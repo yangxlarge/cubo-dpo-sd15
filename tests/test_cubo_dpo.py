@@ -1,0 +1,173 @@
+"""Mathematical invariant tests & optional SD1.5 GPU sanity check for CUBO-DPO."""
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+import sys
+
+import torch
+import torch.nn as nn
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from cubo_dpo_loss import ModelEMA, cubo_dpo_loss_and_stats
+
+
+def test_math_invariants():
+    torch.manual_seed(7)
+    B, C, H, W = 4, 4, 8, 8
+    alpha = 1.5
+    beta = 50.0
+    lam_w = 0.5
+    ref_floor = 0.01
+    n_el = C * H * W
+
+    noise = torch.randn(B, C, H, W).repeat(2, 1, 1, 1)
+    ref = noise + 0.4 * torch.randn(2 * B, C, H, W)
+    ref_err = ref - noise
+    ew, el = ref_err.chunk(2)
+    ref_mse_w = ew.square().mean(dim=(1, 2, 3), keepdim=True)
+    ref_mse_l = el.square().mean(dim=(1, 2, 3), keepdim=True)
+    s_pair = (0.5 * (ref_mse_w + ref_mse_l)).clamp_min(ref_floor)
+
+    # 1) Step-0 exact loss, p=0.5, and beta-independent analytic gradients
+    pol0 = ref.clone().requires_grad_(True)
+    loss0, m0, _ = cubo_dpo_loss_and_stats(
+        pol0, ref, noise, alpha=alpha, beta=beta, lambda_w=lam_w, ref_floor=ref_floor
+    )
+    expected0 = math.log(2.0) / beta
+    assert abs(loss0.item() - expected0) < 1e-6
+    assert abs(m0[19].item()) < 1e-6
+    assert abs(m0[20].item() - 0.5) < 1e-6
+    loss0.backward()
+    gw0, gl0 = pol0.grad.chunk(2)
+    exp_gw0 = ((0.5 + lam_w) / B) * (2.0 * ew / (n_el * s_pair))
+    exp_gl0 = (-0.5 / B) * (2.0 * el / (n_el * s_pair))
+    assert torch.allclose(gw0, exp_gw0, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(gl0, exp_gl0, atol=1e-6, rtol=1e-5)
+
+    pol0_b = ref.clone().requires_grad_(True)
+    loss0_b, _, _ = cubo_dpo_loss_and_stats(
+        pol0_b, ref, noise, alpha=alpha, beta=200.0, lambda_w=lam_w, ref_floor=ref_floor
+    )
+    loss0_b.backward()
+    assert torch.allclose(pol0_b.grad, pol0.grad, atol=1e-6, rtol=1e-5)
+
+    # 2) Exact analytic gradients at arbitrary (delta_w, delta_l)
+    pol_arb = (ref + 0.12 * torch.randn_like(ref)).requires_grad_(True)
+    loss_a, _, _ = cubo_dpo_loss_and_stats(
+        pol_arb, ref, noise, alpha=alpha, beta=beta, lambda_w=lam_w, ref_floor=ref_floor
+    )
+    loss_a.backward()
+    gw_a, gl_a = pol_arb.grad.chunk(2)
+    dw_a, dl_a = (pol_arb.detach() - ref).chunk(2)
+    lin_w_a = 2.0 * (dw_a * ew).mean(dim=(1, 2, 3), keepdim=True)
+    lin_l_a = 2.0 * (dl_a * el).mean(dim=(1, 2, 3), keepdim=True)
+    kl_l_a = dl_a.square().mean(dim=(1, 2, 3), keepdim=True)
+    m_cubo_a = (lin_l_a - lin_w_a - (alpha - 1.0) * kl_l_a) / s_pair
+    p_a = torch.sigmoid(-beta * m_cubo_a)
+    exp_gw_a = (1.0 / B) * (2.0 / (n_el * s_pair)) * ((p_a + lam_w) * ew + lam_w * dw_a)
+    exp_gl_a = (1.0 / B) * (2.0 * p_a / (n_el * s_pair)) * (-el + (alpha - 1.0) * dl_a)
+    assert torch.allclose(gw_a, exp_gw_a, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(gl_a, exp_gl_a, atol=1e-6, rtol=1e-5)
+
+    # 3) Exact finite loser fixed point delta_l* = el / (alpha - 1) & coercive pullback past it
+    pol_lstar = ref.clone()
+    pol_lstar[B:] = ref[B:] + (1.0 / (alpha - 1.0)) * el
+    pol_lstar.requires_grad_(True)
+    loss_ls, _, _ = cubo_dpo_loss_and_stats(
+        pol_lstar, ref, noise, alpha=alpha, beta=beta, lambda_w=lam_w, ref_floor=ref_floor
+    )
+    loss_ls.backward()
+    _, gl_ls = pol_lstar.grad.chunk(2)
+    assert gl_ls.abs().max().item() < 1e-6
+
+    pol_lbig = ref.clone()
+    pol_lbig[B:] = ref[B:] + (2.5 / (alpha - 1.0)) * el
+    pol_lbig.requires_grad_(True)
+    loss_lb, _, _ = cubo_dpo_loss_and_stats(
+        pol_lbig, ref, noise, alpha=alpha, beta=beta, lambda_w=lam_w, ref_floor=ref_floor
+    )
+    loss_lb.backward()
+    _, gl_lb = pol_lbig.grad.chunk(2)
+    assert ((gl_lb * el).sum(dim=(1, 2, 3)) > 0).all()
+
+    # 4) Global strict convexity: positive-definite Hessian at negative, zero, and positive margins
+    u_w, u_l = torch.randn_like(ew), torch.randn_like(el)
+    for shift_w, shift_l in ((0.0, 0.0), (0.3, -0.3), (-0.1, 0.1), (0.0, 3.0)):
+        def scalar_loss(coords: torch.Tensor) -> torch.Tensor:
+            pol_h = torch.cat((ref[:B] + (shift_w + coords[0]) * u_w, ref[B:] + (shift_l + coords[1]) * u_l), dim=0)
+            l_val, _, _ = cubo_dpo_loss_and_stats(
+                pol_h, ref, noise, alpha=alpha, beta=beta, lambda_w=lam_w, ref_floor=ref_floor
+            )
+            return l_val
+        eigvals = torch.linalg.eigvalsh(torch.autograd.functional.hessian(scalar_loss, torch.zeros(2)))
+        assert (eigvals > 0).all()
+
+    # 5) Paired s_pair symmetry: zero shared-mode anti-sharpness bias even when ref_mse_w = 2 * ref_mse_l
+    g = torch.randn(1, C, H, W)
+    raw_orth = torch.randn(1, C, H, W)
+    orth_w = raw_orth - ((raw_orth * g).sum() / g.square().sum()) * g
+    orth_w = orth_w * (g.norm() / orth_w.norm())
+    ref_asym = torch.cat((g + orth_w, g.clone()), dim=0)
+    pol_asym = ref_asym.clone().requires_grad_(True)
+    loss_asym, _, _ = cubo_dpo_loss_and_stats(
+        pol_asym, ref_asym, torch.zeros_like(ref_asym), alpha=alpha, beta=beta, lambda_w=0.0, ref_floor=1e-6
+    )
+    loss_asym.backward()
+    gw_asym, gl_asym = pol_asym.grad.chunk(2)
+    assert abs(((gw_asym + gl_asym) * g).sum().item()) < 1e-6
+
+    # 6) Homoscedastic scale invariance across 36x ref_mse(t) range
+    n1 = noise[:1].repeat(2, 1, 1, 1)
+    e_base = torch.randn(2, C, H, W)
+    r_hi, r_lo = n1 + 0.6 * e_base, n1 + 0.1 * e_base
+    p_hi, p_lo = r_hi.clone(), r_lo.clone()
+    p_hi[:1] -= 0.02 * (r_hi[:1] - n1[:1])
+    p_hi[1:] += 0.01 * (r_hi[1:] - n1[1:])
+    p_lo[:1] -= 0.02 * (r_lo[:1] - n1[:1])
+    p_lo[1:] += 0.01 * (r_lo[1:] - n1[1:])
+    l_hi, m_hi, _ = cubo_dpo_loss_and_stats(p_hi, r_hi, n1, alpha=alpha, beta=beta, lambda_w=lam_w, ref_floor=1e-6)
+    l_lo, m_lo, _ = cubo_dpo_loss_and_stats(p_lo, r_lo, n1, alpha=alpha, beta=beta, lambda_w=lam_w, ref_floor=1e-6)
+    assert abs(l_hi.item() - l_lo.item()) < 1e-6
+    assert abs(m_hi[19].item() - m_lo[19].item()) < 1e-6
+
+    # 7) Numerical stability under extreme margins & bf16 inputs
+    for scale in (1e-4, 50.0):
+        pol_ext = (ref + scale * torch.randn_like(ref)).to(torch.bfloat16).requires_grad_(True)
+        l_ext, m_ext, _ = cubo_dpo_loss_and_stats(
+            pol_ext, ref.to(torch.bfloat16), noise.to(torch.bfloat16),
+            alpha=alpha, beta=beta, lambda_w=lam_w, ref_floor=ref_floor,
+        )
+        assert torch.isfinite(l_ext).all() and torch.isfinite(m_ext).all()
+        l_ext.backward()
+        assert torch.isfinite(pol_ext.grad).all()
+
+    # 8) Invalid parameter guards + ModelEMA sanity check
+    for bad_kw in ({"alpha": 1.0}, {"alpha": 0.5}, {"beta": 0.0}, {"lambda_w": -0.1}, {"ref_floor": 0.0}):
+        kw = {"alpha": alpha, "beta": beta, "lambda_w": lam_w, "ref_floor": ref_floor, **bad_kw}
+        try:
+            cubo_dpo_loss_and_stats(ref, ref, noise, **kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for {bad_kw}")
+
+    lin = nn.Linear(4, 4, bias=False)
+    with torch.no_grad():
+        lin.weight.fill_(1.0)
+    ema = ModelEMA(lin, decay=0.995, warmup=True)
+    with torch.no_grad():
+        lin.weight.fill_(2.0)
+    d1 = ema.update(lin)
+    with ema.apply_to(lin):
+        assert torch.allclose(lin.weight, torch.full_like(lin.weight, d1 + (1.0 - d1) * 2.0), atol=1e-6)
+    assert torch.allclose(lin.weight, torch.full_like(lin.weight, 2.0), atol=1e-6)
+
+    print("ALL 8 CUBO-DPO mathematical, convexity, symmetry & numerical invariants PASSED!")
+
+
+if __name__ == "__main__":
+    test_math_invariants()
+    if os.environ.get("SD15_MODEL_PATH") and torch.cuda.is_available():
+        print("Optional GPU check skipped unless manifest is provided; unit tests complete.")

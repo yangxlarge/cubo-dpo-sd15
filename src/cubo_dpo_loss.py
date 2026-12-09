@@ -1,0 +1,174 @@
+"""Core CUBO-DPO (Form A) loss and optional float32 ModelEMA.
+
+Exact Rényi-alpha variational upper-bound Diffusion-DPO (zero hard clipping, zero concave terms):
+  - Replaces Wallace et al.'s reversed-Jensen ELBO lower bound on losers with the valid single-step
+    Rényi-alpha variational upper bound B_alpha(l) (alpha > 1), flipping the illegal concave -||delta_l||^2
+    into a strictly convex +(alpha - 1) ||delta_l||^2 penalty;
+  - Paired homoscedastic timestep variance scale s_pair = max(0.5 * sg(ref_mse_w + ref_mse_l), ref_floor),
+    matching exact DDPM single-step weight w_t(t) and removing s_w != s_l sharpness bias;
+  - Globally strictly convex, C^inf smooth, coercive objective:
+        L = (1 / beta) * softplus(-beta * [m_lin - (alpha - 1) * rel_kl_l]) + lambda_w * rel_dw
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import math
+
+import torch
+import torch.nn.functional as F
+
+
+def cubo_dpo_loss_and_stats(
+    policy: torch.Tensor,
+    reference: torch.Tensor,
+    noise: torch.Tensor,
+    *,
+    alpha: float = 1.5,
+    beta: float = 50.0,
+    lambda_w: float = 0.5,
+    ref_floor: float = 0.01,
+):
+    """Compute CUBO-DPO (Form A) loss and exact per-pair diagnostics in float32.
+
+    Args:
+        policy: Predicted epsilon tensor of shape (2*B, C, H, W), stacked as [winners, losers].
+        reference: Frozen reference epsilon tensor of shape (2*B, C, H, W).
+        noise: Shared forward Gaussian noise tensor of shape (2*B, C, H, W).
+        alpha: Rényi-alpha upper-bound order (strictly > 1.0; 2.0 is canonical chi^2 CUBO, 1.5 default).
+        beta: Logistic inverse temperature on dimensionless m_cubo (strictly > 0.0).
+        lambda_w: Weight on Winner-ELBO manifold anchor rel_dw (>= 0.0; >= 0.5 guarantees zero winner overshoot).
+        ref_floor: Numerical floor epsilon_0 on paired timestep variance scale s_pair (> 0.0).
+
+    Returns:
+        total_loss: Scalar float32 loss tensor with gradients flowing cleanly into both winner and loser branches.
+        metrics: 22-element detached float32 diagnostic vector averaged over the batch.
+        pair_stats: Tuple of per-pair detached tensors (m_cubo, drift_w, drift_l) of shape (B,).
+    """
+    if not (math.isfinite(alpha) and alpha > 1.0):
+        raise ValueError(f"CUBO-DPO requires finite alpha > 1.0, got {alpha}")
+    if not (math.isfinite(beta) and beta > 0.0):
+        raise ValueError(f"CUBO-DPO requires finite beta > 0.0, got {beta}")
+    if not (math.isfinite(lambda_w) and lambda_w >= 0.0):
+        raise ValueError(f"CUBO-DPO requires finite lambda_w >= 0.0, got {lambda_w}")
+    if not (math.isfinite(ref_floor) and ref_floor > 0.0):
+        raise ValueError(f"CUBO-DPO requires finite ref_floor > 0.0, got {ref_floor}")
+
+    policy_f = policy.float()
+    reference_f = reference.float()
+    noise_f = noise.float()
+    delta = policy_f - reference_f
+    ref_err = reference_f - noise_f
+
+    # Compute exact float32 MSEs & direct inner products to avoid catastrophic cancellation of (policy_mse - ref_mse).
+    policy_mse = (policy_f - noise_f).square().mean(dim=(1, 2, 3))
+    ref_mse = ref_err.square().mean(dim=(1, 2, 3))
+    kl_mse = delta.square().mean(dim=(1, 2, 3))
+    lin_err = 2.0 * (delta * ref_err).mean(dim=(1, 2, 3))
+    drift = lin_err + kl_mse
+
+    lin_w, lin_l = lin_err.chunk(2)
+    drift_w, drift_l = drift.chunk(2)
+    kl_w, kl_l = kl_mse.chunk(2)
+    pol_w, pol_l = policy_mse.detach().chunk(2)
+    ref_w, ref_l = ref_mse.detach().chunk(2)
+
+    # Paired homoscedastic timestep variance scale s_pair = max(0.5 * sg(ref_mse_w + ref_mse_l), ref_floor).
+    s_pair = (0.5 * (ref_w + ref_l)).clamp_min(ref_floor)
+
+    m_lin = (lin_l - lin_w) / s_pair
+    rel_kl_w = kl_w / s_pair
+    rel_kl_l = kl_l / s_pair
+    rel_dw = drift_w / s_pair
+    rel_dl = drift_l / s_pair
+
+    quad_penalty_vec = (alpha - 1.0) * rel_kl_l
+    m_cubo = m_lin - quad_penalty_vec
+
+    # C^inf smooth Rényi-alpha CUBO logistic loss + Winner-ELBO manifold anchor (-lambda_w * B_{0+}(w)).
+    pref_loss_vec = F.softplus(-beta * m_cubo) / beta
+    win_loss_vec = lambda_w * rel_dw
+
+    pref_loss = pref_loss_vec.mean()
+    win_loss = win_loss_vec.mean()
+    total_loss = pref_loss + win_loss
+
+    with torch.no_grad():
+        raw_rel_margin = rel_dl.detach() - rel_dw.detach()
+        raw_implicit_acc = (raw_rel_margin > 0).float().mean()
+        cubo_acc = (m_cubo.detach() > 0).float().mean()
+        p_weight = torch.sigmoid(-beta * m_cubo.detach())
+
+        metrics = torch.stack((
+            total_loss.detach(),
+            pref_loss.detach(),
+            win_loss.detach(),
+            raw_implicit_acc,
+            cubo_acc,
+            pol_w.mean(),
+            pol_l.mean(),
+            ref_w.mean(),
+            ref_l.mean(),
+            kl_w.detach().mean(),
+            kl_l.detach().mean(),
+            drift_w.detach().mean(),
+            drift_l.detach().mean(),
+            rel_dw.detach().mean(),
+            rel_dl.detach().mean(),
+            rel_kl_w.detach().mean(),
+            rel_kl_l.detach().mean(),
+            m_lin.detach().mean(),
+            quad_penalty_vec.detach().mean(),
+            m_cubo.detach().mean(),
+            p_weight.mean(),
+            s_pair.mean(),
+        ))
+        pair_stats = (m_cubo.detach(), drift_w.detach(), drift_l.detach())
+    return total_loss, metrics, pair_stats
+
+
+class ModelEMA:
+    """Optional float32 EMA shadow copy of U-Net parameters (rank-0 only; zero DDP overhead)."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.995, warmup: bool = True):
+        if not (0.0 <= decay < 1.0):
+            raise ValueError(f"EMA decay must be in [0, 1), got {decay}")
+        self.decay = float(decay)
+        self.warmup = bool(warmup)
+        self.updates = 0
+        self.shadow: dict[str, torch.Tensor] = {
+            name: param.detach().float().clone()
+            for name, param in model.named_parameters()
+            if param.requires_grad
+        }
+
+    def effective_decay(self) -> float:
+        if not self.warmup:
+            return self.decay
+        return min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> float:
+        self.updates += 1
+        d = self.effective_decay()
+        one_minus_d = 1.0 - d
+        for name, param in model.named_parameters():
+            if name in self.shadow:
+                self.shadow[name].mul_(d).add_(param.detach().float(), alpha=one_minus_d)
+        return d
+
+    @contextmanager
+    def apply_to(self, model: torch.nn.Module):
+        """Temporarily load EMA weights into `model`, restoring live weights cleanly on exit."""
+        backup: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name in self.shadow:
+                    backup[name] = param.detach().clone()
+                    param.copy_(self.shadow[name].to(device=param.device, dtype=param.dtype))
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    if name in backup:
+                        param.copy_(backup[name])
