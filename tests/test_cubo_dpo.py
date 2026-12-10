@@ -144,8 +144,8 @@ def test_math_invariants():
         assert torch.isfinite(pol_ext.grad).all()
 
     # 8) Invalid parameter guards + ModelEMA sanity check
-    for bad_kw in ({"alpha": 1.0}, {"alpha": 0.5}, {"beta": 0.0}, {"lambda_w": -0.1}, {"ref_floor": 0.0}):
-        kw = {"alpha": alpha, "beta": beta, "lambda_w": lam_w, "ref_floor": ref_floor, **bad_kw}
+    for bad_kw in ({"alpha": 1.0}, {"alpha": 0.5}, {"beta": 0.0}, {"lambda_w": -0.1}, {"ref_floor": 0.0}, {"kl_quad": -1.0}):
+        kw = {"alpha": alpha, "beta": beta, "lambda_w": lam_w, "ref_floor": ref_floor, "kl_quad": 0.0, **bad_kw}
         try:
             cubo_dpo_loss_and_stats(ref, ref, noise, **kw)
         except ValueError:
@@ -177,7 +177,66 @@ def test_math_invariants():
     assert torch.allclose(m_4d, m_3d, atol=1e-6, rtol=1e-5)
     assert torch.allclose(pol_4d.grad.reshape_as(pol_3d), pol_3d.grad, atol=1e-6, rtol=1e-5)
 
-    print("ALL 9 CUBO-DPO mathematical, convexity, Flow-Matching 3D/4D, symmetry & numerical invariants PASSED!")
+    # 10) Stabilized 2nd-order chi^2 KL barrier (kl_quad > 0, v3 config): exact analytic gradients,
+    #     step-0 equivalence with kl_quad=0, global strict convexity & 3D Flow Matching equivalence
+    kappa = 25.0
+    beta_v3 = 70.0
+    rf_v3 = 0.06
+    s_pair_v3 = (0.5 * (ref_mse_w + ref_mse_l)).clamp_min(rf_v3)
+
+    # Step-0 gradients must be strictly invariant to kl_quad (O(||delta||^3) barrier at origin)
+    p0_k0 = ref.clone().requires_grad_(True)
+    p0_k25 = ref.clone().requires_grad_(True)
+    l0_k0, _, _ = cubo_dpo_loss_and_stats(p0_k0, ref, noise, alpha=alpha, beta=beta_v3, lambda_w=lam_w, ref_floor=rf_v3, kl_quad=0.0)
+    l0_k25, m0_k25, _ = cubo_dpo_loss_and_stats(p0_k25, ref, noise, alpha=alpha, beta=beta_v3, lambda_w=lam_w, ref_floor=rf_v3, kl_quad=kappa)
+    l0_k0.backward()
+    l0_k25.backward()
+    assert abs(l0_k0.item() - l0_k25.item()) < 1e-6
+    assert torch.allclose(p0_k0.grad, p0_k25.grad, atol=1e-6, rtol=1e-5)
+    assert abs(m0_k25[22].item() - 1.0) < 1e-6 and abs(m0_k25[23].item() - 1.0) < 1e-6
+
+    # Exact analytic gradients at arbitrary (delta_w, delta_l) with kl_quad=25.0
+    pol_v3 = (ref + 0.08 * torch.randn_like(ref)).requires_grad_(True)
+    l_v3, m_v3, _ = cubo_dpo_loss_and_stats(pol_v3, ref, noise, alpha=alpha, beta=beta_v3, lambda_w=lam_w, ref_floor=rf_v3, kl_quad=kappa)
+    l_v3.backward()
+    gw_v3, gl_v3 = pol_v3.grad.chunk(2)
+    dw_v3, dl_v3 = (pol_v3.detach() - ref).chunk(2)
+    lin_w_v3 = 2.0 * (dw_v3 * ew).mean(dim=(1, 2, 3), keepdim=True)
+    lin_l_v3 = 2.0 * (dl_v3 * el).mean(dim=(1, 2, 3), keepdim=True)
+    rkl_w_v3 = dw_v3.square().mean(dim=(1, 2, 3), keepdim=True) / s_pair_v3
+    rkl_l_v3 = dl_v3.square().mean(dim=(1, 2, 3), keepdim=True) / s_pair_v3
+    m_cubo_v3 = (lin_l_v3 - lin_w_v3) / s_pair_v3 - (alpha - 1.0) * (rkl_l_v3 + kappa * rkl_l_v3.square())
+    p_v3 = torch.sigmoid(-beta_v3 * m_cubo_v3)
+    cw_v3 = 1.0 + 2.0 * kappa * rkl_w_v3
+    cl_v3 = 1.0 + 2.0 * kappa * rkl_l_v3
+    exp_gw_v3 = (1.0 / B) * (2.0 / (n_el * s_pair_v3)) * ((p_v3 + lam_w) * ew + lam_w * cw_v3 * dw_v3)
+    exp_gl_v3 = (1.0 / B) * (2.0 * p_v3 / (n_el * s_pair_v3)) * (-el + (alpha - 1.0) * cl_v3 * dl_v3)
+    assert torch.allclose(gw_v3, exp_gw_v3, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(gl_v3, exp_gl_v3, atol=1e-6, rtol=1e-5)
+    assert m_v3[22].item() > 1.0 and m_v3[23].item() > 1.0
+
+    # Global strict convexity with kl_quad=25.0 across negative, zero, positive & extreme shifts
+    for shift_w, shift_l in ((0.0, 0.0), (0.3, -0.3), (-0.1, 0.1), (0.0, 2.0)):
+        def scalar_loss_v3(coords: torch.Tensor) -> torch.Tensor:
+            pol_h = torch.cat((ref[:B] + (shift_w + coords[0]) * u_w, ref[B:] + (shift_l + coords[1]) * u_l), dim=0)
+            l_val, _, _ = cubo_dpo_loss_and_stats(
+                pol_h, ref, noise, alpha=alpha, beta=beta_v3, lambda_w=lam_w, ref_floor=rf_v3, kl_quad=kappa
+            )
+            return l_val
+        eigvals = torch.linalg.eigvalsh(torch.autograd.functional.hessian(scalar_loss_v3, torch.zeros(2)))
+        assert (eigvals > 0).all()
+
+    # 3D Flow Matching equivalence with kl_quad=25.0
+    pol_v3_3d = pol_v3.detach().reshape(2 * B, H * W, C).clone().requires_grad_(True)
+    l_v3_3d, m_v3_3d, _ = cubo_dpo_loss_and_stats(
+        pol_v3_3d, ref_3d, v_tgt_3d, alpha=alpha, beta=beta_v3, lambda_w=lam_w, ref_floor=rf_v3, kl_quad=kappa
+    )
+    l_v3_3d.backward()
+    assert abs(l_v3.item() - l_v3_3d.item()) < 1e-6
+    assert torch.allclose(m_v3, m_v3_3d, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(pol_v3.grad.reshape_as(pol_v3_3d), pol_v3_3d.grad, atol=1e-6, rtol=1e-5)
+
+    print("ALL 10 CUBO-DPO mathematical, convexity, kl_quad trust-region, Flow-Matching 3D/4D & stability invariants PASSED!")
 
 
 if __name__ == "__main__":

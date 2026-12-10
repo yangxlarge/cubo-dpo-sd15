@@ -2,12 +2,15 @@
 set -euo pipefail
 
 # Generic 8-GPU SD1.5 CUBO-DPO launch script.
+# Default parameters match the best-performing Stabilized CUBO-DPO (v3) configuration:
+#   alpha=1.5, beta=70.0, lambda_w=0.5, ref_floor=0.06, kl_quad=25.0 (Peak 0.21295 @ s25k, 0.21276 @ s29k).
+# For canonical Form A (v1), override: CUBO_BETA=50.0 CUBO_REF_FLOOR=0.01 CUBO_KL_QUAD=0.0
 # Example:
 #   SD15_MODEL=/path/to/stable-diffusion-v1-5 \
 #   TRAIN_MANIFEST=/path/to/train.jsonl \
 #   EVAL_PROMPTS=/path/to/prompts.jsonl \
 #   EMA_DECAY=0.0 \
-#   bash scripts/train_sd15_8gpu.sh outputs/cubo-dpo-live 30000
+#   bash scripts/train_sd15_8gpu.sh outputs/cubo-dpo-v3-live 30000
 
 OUT_ROOT="${1:?Usage: bash scripts/train_sd15_8gpu.sh <output_root> [max_steps]}"
 MAX_STEPS="${2:-30000}"
@@ -20,9 +23,10 @@ NUM_GPUS="${NUM_GPUS:-8}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"
 LEARNING_RATE="${LEARNING_RATE:-3.2e-7}"
 CUBO_ALPHA="${CUBO_ALPHA:-1.5}"
-CUBO_BETA="${CUBO_BETA:-50.0}"
+CUBO_BETA="${CUBO_BETA:-70.0}"
 CUBO_LAMBDA_W="${CUBO_LAMBDA_W:-0.5}"
-CUBO_REF_FLOOR="${CUBO_REF_FLOOR:-0.01}"
+CUBO_REF_FLOOR="${CUBO_REF_FLOOR:-0.06}"
+CUBO_KL_QUAD="${CUBO_KL_QUAD:-25.0}"
 EMA_DECAY="${EMA_DECAY:-0.0}"
 MAX_GRAD_NORM="${MAX_GRAD_NORM:-1.0}"
 SAVE_STEPS="${SAVE_STEPS:-1000}"
@@ -49,6 +53,7 @@ CMD=(
   --cubo_beta "$CUBO_BETA"
   --cubo_lambda_w "$CUBO_LAMBDA_W"
   --cubo_ref_floor "$CUBO_REF_FLOOR"
+  --cubo_kl_quad "$CUBO_KL_QUAD"
   --ema_decay "$EMA_DECAY"
   --max_grad_norm "$MAX_GRAD_NORM"
   --warmup_steps 50

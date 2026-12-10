@@ -6,8 +6,10 @@ Exact Rényi-alpha variational upper-bound Diffusion-DPO (zero hard clipping, ze
     into a strictly convex +(alpha - 1) ||delta_l||^2 penalty;
   - Paired homoscedastic timestep variance scale s_pair = max(0.5 * sg(ref_mse_w + ref_mse_l), ref_floor),
     matching exact DDPM single-step weight w_t(t) and removing s_w != s_l sharpness bias;
-  - Globally strictly convex, C^inf smooth, coercive objective:
-        L = (1 / beta) * softplus(-beta * [m_lin - (alpha - 1) * rel_kl_l]) + lambda_w * rel_dw
+  - Optional C^inf smooth 2nd-order chi^2 KL trust-region barrier phi_kappa(k) = k + kl_quad * k^2
+    (zero distortion at step 0, globally strictly convex & coercive, braking long-horizon memorization drift):
+        L = (1 / beta) * softplus(-beta * [m_lin - (alpha - 1) * phi_kappa(rel_kl_l)])
+            + lambda_w * (rel_dw + kl_quad * rel_kl_w^2)
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ def cubo_dpo_loss_and_stats(
     beta: float = 50.0,
     lambda_w: float = 0.5,
     ref_floor: float = 0.01,
+    kl_quad: float = 0.0,
 ):
     """Compute CUBO-DPO (Form A) loss and exact per-pair diagnostics in float32.
 
@@ -42,10 +45,12 @@ def cubo_dpo_loss_and_stats(
         beta: Logistic inverse temperature on dimensionless m_cubo (strictly > 0.0).
         lambda_w: Weight on Winner-ELBO manifold anchor rel_dw (>= 0.0; >= 0.5 guarantees zero winner overshoot).
         ref_floor: Numerical floor epsilon_0 on paired timestep variance scale s_pair (> 0.0).
+        kl_quad: Optional 2nd-order chi^2 convex KL trust-region coefficient kappa >= 0.0 upgrading
+            ``k -> phi_kappa(k) = k + kl_quad * k^2`` (0.0 = canonical Form A; 25.0 = stabilized long-horizon config).
 
     Returns:
         total_loss: Scalar float32 loss tensor with gradients flowing cleanly into both winner and loser branches.
-        metrics: 22-element detached float32 diagnostic vector averaged over the batch.
+        metrics: 24-element detached float32 diagnostic vector averaged over the batch.
         pair_stats: Tuple of per-pair detached tensors (m_cubo, drift_w, drift_l) of shape (B,).
     """
     if not (math.isfinite(alpha) and alpha > 1.0):
@@ -56,6 +61,8 @@ def cubo_dpo_loss_and_stats(
         raise ValueError(f"CUBO-DPO requires finite lambda_w >= 0.0, got {lambda_w}")
     if not (math.isfinite(ref_floor) and ref_floor > 0.0):
         raise ValueError(f"CUBO-DPO requires finite ref_floor > 0.0, got {ref_floor}")
+    if not (math.isfinite(kl_quad) and kl_quad >= 0.0):
+        raise ValueError(f"CUBO-DPO requires finite kl_quad >= 0.0, got {kl_quad}")
     if policy.ndim < 2 or policy.shape[0] % 2 != 0:
         raise ValueError(f"Expected policy tensor of shape (2*B, ...), got {tuple(policy.shape)}")
 
@@ -88,12 +95,17 @@ def cubo_dpo_loss_and_stats(
     rel_dw = drift_w / s_pair
     rel_dl = drift_l / s_pair
 
-    quad_penalty_vec = (alpha - 1.0) * rel_kl_l
+    # Smooth convex 2nd-order chi^2 KL barrier: phi_kappa(k) = k + kl_quad * k^2 (phi'(k) = 1 + 2*kl_quad*k >= 1).
+    # At kl_quad=0 this is bit-for-bit identical to canonical Form A; for kl_quad>0 it remains C^inf smooth,
+    # globally strictly convex, and strictly valid as variational upper/lower bounds while braking high-KL memorization.
+    phi_kl_l = rel_kl_l + kl_quad * rel_kl_l.square() if kl_quad > 0.0 else rel_kl_l
+    quad_penalty_vec = (alpha - 1.0) * phi_kl_l
     m_cubo = m_lin - quad_penalty_vec
 
     # C^inf smooth Rényi-alpha CUBO logistic loss + Winner-ELBO manifold anchor (-lambda_w * B_{0+}(w)).
     pref_loss_vec = F.softplus(-beta * m_cubo) / beta
-    win_loss_vec = lambda_w * rel_dw
+    win_anchor_vec = rel_dw + kl_quad * rel_kl_w.square() if kl_quad > 0.0 else rel_dw
+    win_loss_vec = lambda_w * win_anchor_vec
 
     pref_loss = pref_loss_vec.mean()
     win_loss = win_loss_vec.mean()
@@ -104,6 +116,8 @@ def cubo_dpo_loss_and_stats(
         raw_implicit_acc = (raw_rel_margin > 0).float().mean()
         cubo_acc = (m_cubo.detach() > 0).float().mean()
         p_weight = torch.sigmoid(-beta * m_cubo.detach())
+        eff_cw = 1.0 + 2.0 * kl_quad * rel_kl_w.detach()
+        eff_cl = 1.0 + 2.0 * kl_quad * rel_kl_l.detach()
 
         metrics = torch.stack((
             total_loss.detach(),
@@ -128,6 +142,8 @@ def cubo_dpo_loss_and_stats(
             m_cubo.detach().mean(),
             p_weight.mean(),
             s_pair.mean(),
+            eff_cw.mean(),
+            eff_cl.mean(),
         ))
         pair_stats = (m_cubo.detach(), drift_w.detach(), drift_l.detach())
     return total_loss, metrics, pair_stats

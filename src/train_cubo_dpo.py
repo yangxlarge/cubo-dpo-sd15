@@ -123,6 +123,7 @@ def save_unet_checkpoint(args, accelerator, unet, step: int, ema: ModelEMA | Non
         "cubo_beta": args.cubo_beta,
         "cubo_lambda_w": args.cubo_lambda_w,
         "cubo_ref_floor": args.cubo_ref_floor,
+        "cubo_kl_quad": args.cubo_kl_quad,
         "ema_decay": args.ema_decay,
         "weights_type": "ema" if ema is not None else "live",
     }
@@ -194,6 +195,7 @@ def train(args):
         "cubo_beta": args.cubo_beta,
         "cubo_lambda_w": args.cubo_lambda_w,
         "cubo_ref_floor": args.cubo_ref_floor,
+        "cubo_kl_quad": args.cubo_kl_quad,
         "ema_decay": args.ema_decay,
         "learning_rate": args.learning_rate,
         "weight_decay": args.weight_decay,
@@ -204,7 +206,8 @@ def train(args):
     })
     accelerator.print(
         f"objective: CUBO-DPO (Form A, paired s_pair, alpha={args.cubo_alpha}, beta={args.cubo_beta}, "
-        f"lambda_w={args.cubo_lambda_w}, ref_floor={args.cubo_ref_floor}, ema_decay={args.ema_decay})\n"
+        f"lambda_w={args.cubo_lambda_w}, ref_floor={args.cubo_ref_floor}, kl_quad={args.cubo_kl_quad}, "
+        f"ema_decay={args.ema_decay})\n"
         f"num pairs: {len(pairs)} | epochs: {epochs} | global_batch: "
         f"{accelerator.num_processes * args.train_batch_size * accumulation} | lr: {args.learning_rate}",
         flush=True,
@@ -212,7 +215,7 @@ def train(args):
 
     progress = tqdm(total=total, initial=0, desc="steps", disable=not accelerator.is_main_process)
     step = 0
-    metrics = torch.zeros(22, device=device)
+    metrics = torch.zeros(24, device=device)
     t1 = timestep_count // 3
     t2 = (2 * timestep_count) // 3
     timestep_ranges = ((0, t1 - 1), (t1, t2 - 1), (t2, timestep_count - 1))
@@ -238,6 +241,7 @@ def train(args):
                     beta=args.cubo_beta,
                     lambda_w=args.cubo_lambda_w,
                     ref_floor=args.cubo_ref_floor,
+                    kl_quad=args.cubo_kl_quad,
                 )
                 accelerator.backward(loss)
                 metrics += m_vec
@@ -269,6 +273,7 @@ def train(args):
                 kl_w, kl_l, w_drift, l_drift,
                 rel_dw, rel_dl, rel_kl_w, rel_kl_l,
                 m_lin_v, quad_pen_v, m_cubo_v, p_mean_v, s_pair_v,
+                eff_cw_v, eff_cl_v,
             ) = (accelerator.reduce(metrics, reduction="mean") / accumulation).tolist()
             if not math.isfinite(total_loss_v):
                 raise RuntimeError(f"Non-finite CUBO-DPO loss at step {step}")
@@ -300,6 +305,8 @@ def train(args):
                 "cubo/rel_kl_w": rel_kl_w,
                 "cubo/rel_kl_l": rel_kl_l,
                 "cubo/s_pair": s_pair_v,
+                "cubo/eff_cw": eff_cw_v,
+                "cubo/eff_cl": eff_cl_v,
                 "cubo/grad_norm": last_grad_norm,
             }
             totals = accelerator.reduce(timestep_metrics, reduction="sum").tolist()
@@ -377,7 +384,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cubo_lambda_w", type=float, default=0.5,
                         help="Weight on Winner-ELBO manifold anchor rel_dw (default 0.5).")
     parser.add_argument("--cubo_ref_floor", type=float, default=0.01,
-                        help="Numerical floor on paired timestep variance scale s_pair.")
+                        help="Numerical floor on paired timestep variance scale s_pair (0.01 canonical; 0.06 v3).")
+    parser.add_argument("--cubo_kl_quad", type=float, default=0.0,
+                        help="2nd-order chi^2 convex KL trust-region barrier kappa >= 0.0 (0.0 canonical; 25.0 v3).")
     parser.add_argument("--ema_decay", type=float, default=0.0,
                         help="Optional float32 EMA decay for saved/eval weights (0.0 = live weights; 0.995 = EMA).")
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -407,6 +416,8 @@ if __name__ == "__main__":
         raise SystemExit("--cubo_lambda_w must be finite and non-negative")
     if not (math.isfinite(args.cubo_ref_floor) and args.cubo_ref_floor > 0.0):
         raise SystemExit("--cubo_ref_floor must be finite and positive")
+    if not (math.isfinite(args.cubo_kl_quad) and args.cubo_kl_quad >= 0.0):
+        raise SystemExit("--cubo_kl_quad must be finite and non-negative")
     if not (math.isfinite(args.ema_decay) and 0.0 <= args.ema_decay < 1.0):
         raise SystemExit("--ema_decay must be in [0, 1)")
     train(args)
