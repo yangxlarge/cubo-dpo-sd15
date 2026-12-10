@@ -59,12 +59,12 @@ Setting $\kappa = 0$ gives canonical **CUBO-DPO (v1)**; setting $\kappa > 0$ (e.
 | Orig Diffusion-DPO (`β=1500`) | Live (`EMA=0`) | `0.21265 @ s8k` | `0.19429 @ s32k` | **Collapses** (`kl_l=0.1094`, `l_dr=+0.1098`, `w_dr=+0.0612`) |
 | **CUBO-DPO v1 (`α=1.5, β=50, λ_w=0.5, ε_0=0.01, κ=0`)** | **Live (`EMA=0`)** | `0.21259 @ s16k` (WR `74.8%`) | `0.21205 @ s28k` | Zero collapse (`kl_l=0.00110 < kl_w=0.00173`, `l_dr=-0.00044`) |
 | **CUBO-DPO v1 (`α=1.5, β=50, λ_w=0.5, ε_0=0.01, κ=0`)** | **EMA (`0.995`)** | `0.21261 @ s16k` (WR `73.8%`) | `0.21201 @ s22k` | Matches v1 live peak/trajectory (late drift is not live jitter) |
-| **CUBO-DPO v3 (`α=1.5, β=70, λ_w=0.5, ε_0=0.06, κ=25`)** | **Live (`EMA=0`)** | **`0.21295 @ s25k` (WR `78.6%`)** | **`0.21276 @ s29k`** | **Best peak & flattest long-horizon** (`kl_l=0.00069 < kl_w=0.00104`, `l_dr=-0.00046`, `w_dr=-0.00276`) |
+| **CUBO-DPO v3 (`α=1.5, β=70, λ_w=0.5, ε_0=0.06, κ=25`)** | **Live (`EMA=0`)** | **`0.21304 @ s35k`** (Peak WR `78.6%`) | **`0.21287 @ s37k`** (WR `76.2%`, 415 ep) | **Best peak & 415-epoch flat plateau** (`kl_l=0.00076 < kl_w=0.00120`, `l_dr=-0.00038`, `w_dr=-0.00320`) |
 
 ### Key Observations
-- **Strictly outperforms Original Diffusion-DPO in BOTH peak quality and 320-epoch stability**: With the smooth 2nd-order $\chi^2$ KL trust-region barrier (`κ=25`) and balanced high-noise variance floor (`ε_0=0.06`), **CUBO-DPO v3** reaches **`0.21295 @ s25k` (`+0.00030` above Orig Diffusion-DPO's peak `0.21265`, Win Rate `78.6%`)** and stays at **`0.21276 @ s29k`** (still above Orig DPO's all-time peak after ~320 epochs, with 11 consecutive checkpoints `s19k–s29k` averaging `0.21273`, and only `-0.00019` from peak vs Orig DPO's `-0.01836` collapse to `0.19429`).
-- **159× tighter loser KL, zero hard clipping**: At `s29k`, CUBO-DPO v3 holds `kl_loser = 0.00069` (`< kl_winner = 0.00104`), `winner_mse_drift = -0.00276`, and `loser_mse_drift = -0.00046` with `>=14k` step-to-step jitter `0.00013` (smoother than v1's `0.00017` and matching Winner-SFT) — **100% natively from the globally strictly convex $C^\infty$ objective** (zero EMA, zero LR decay, zero clipping).
-- **Controlled ablation clarifies the drift mechanism**: Comparing v1 Live (`0.21259 → 0.21205`) vs v1 EMA (`0.21261 → 0.21201`) proved late drift on 2,926 pairs was constant-LR memorization rather than live weight noise; adding `φ_κ(k) = k + 25 k^2` + `ε_0 = 0.06` eliminated that residual drift and unlocked `+0.00036` higher peak (`0.21295`) and `+0.00071` higher `s28k–s29k` performance (`0.21276`).
+- **Strictly outperforms Original Diffusion-DPO in BOTH peak quality and 415-epoch stability**: With the smooth 2nd-order $\chi^2$ KL trust-region barrier (`κ=25`) and balanced high-noise variance floor (`ε_0=0.06`), **CUBO-DPO v3** runs cleanly to **37,925 steps (~415 epochs)**, breaking **`0.21304 @ s35k` (`+0.00039` above Orig Diffusion-DPO's peak `0.21265`, Peak Win Rate `78.6% @ s25k`)**, with `s36k = 0.21298` and final evaluated checkpoint **`0.21287 @ s37k`** (WR `76.2%`, only `-0.00017` below peak and still `+0.00022` above Orig DPO's all-time peak and `+0.00167` above Winner-SFT at `s38k`). Across **19 consecutive 1k-step checkpoints (`s19k–s37k`)**, it averages **`0.21278`** (range `[0.21259, 0.21304]`).
+- **144× tighter loser KL, zero hard clipping**: At `s37.9k`, CUBO-DPO v3 holds `kl_loser = 0.00076` (`< kl_winner = 0.00120`), `winner_mse_drift = -0.00320`, and `loser_mse_drift = -0.00038` with `>=14k` step-to-step jitter `0.00013` (smoother than v1's `0.00017` and matching Winner-SFT) — **100% natively from the globally strictly convex $C^\infty$ objective** (zero EMA, zero LR decay, zero clipping).
+- **Controlled ablation clarifies the drift mechanism**: Comparing v1 Live (`0.21259 → 0.21205`) vs v1 EMA (`0.21261 → 0.21201`) proved late drift on 2,926 pairs was constant-LR memorization rather than live weight noise; adding `φ_κ(k) = k + 25 k^2` + `ε_0 = 0.06` eliminated that residual drift over 415 epochs and unlocked `+0.00045` higher peak (`0.21304`) and `+0.00082` higher long-horizon score (`0.21287`).
 
 ---
 
@@ -131,12 +131,12 @@ pip install -r requirements.txt
 # 1. Verify all 10 mathematical, convexity, kl_quad trust-region, Flow-Matching 3D/4D & numerical invariants
 python tests/test_cubo_dpo.py
 
-# 2. Train SD1.5 full U-Net on 8 GPUs — Recommended Stabilized CUBO-DPO v3 (Peak 0.21295 @ s25k, 0.21276 @ s29k)
+# 2. Train SD1.5 full U-Net on 8 GPUs — Recommended Stabilized CUBO-DPO v3 (Peak 0.21304 @ s35k, 0.21287 @ s37k)
 SD15_MODEL=runwayml/stable-diffusion-v1-5 \
 TRAIN_MANIFEST=/path/to/train.jsonl \
 EVAL_PROMPTS=/path/to/prompts_500.jsonl \
 CUBO_ALPHA=1.5 CUBO_BETA=70.0 CUBO_LAMBDA_W=0.5 CUBO_REF_FLOOR=0.06 CUBO_KL_QUAD=25.0 EMA_DECAY=0.0 \
-bash scripts/train_sd15_8gpu.sh outputs/cubo-dpo-v3-live 30000
+bash scripts/train_sd15_8gpu.sh outputs/cubo-dpo-v3-live 38000
 
 # (Optional) Canonical CUBO-DPO v1 without quartic KL trust region:
 # CUBO_BETA=50.0 CUBO_REF_FLOOR=0.01 CUBO_KL_QUAD=0.0 EMA_DECAY=0.0 bash scripts/train_sd15_8gpu.sh outputs/cubo-dpo-v1-live 30000

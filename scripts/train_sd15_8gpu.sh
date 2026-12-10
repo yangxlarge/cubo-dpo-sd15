@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Generic 8-GPU SD1.5 CUBO-DPO launch script.
 # Default parameters match the best-performing Stabilized CUBO-DPO (v3) configuration:
-#   alpha=1.5, beta=70.0, lambda_w=0.5, ref_floor=0.06, kl_quad=25.0 (Peak 0.21295 @ s25k, 0.21276 @ s29k).
+#   alpha=1.5, beta=70.0, lambda_w=0.5, ref_floor=0.06, kl_quad=25.0 (Peak 0.21304 @ s35k, 0.21287 @ s37k).
 # For canonical Form A (v1), override: CUBO_BETA=50.0 CUBO_REF_FLOOR=0.01 CUBO_KL_QUAD=0.0
 # Example:
 #   SD15_MODEL=/path/to/stable-diffusion-v1-5 \
