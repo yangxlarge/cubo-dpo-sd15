@@ -30,10 +30,14 @@ def cubo_dpo_loss_and_stats(
 ):
     """Compute CUBO-DPO (Form A) loss and exact per-pair diagnostics in float32.
 
+    Supports both DDPM noise prediction (4D latents ``(2*B, C, H, W)``) and Flow Matching / Rectified Flow
+    velocity prediction (e.g., FLUX/SD3 3D packed DiT tokens ``(2*B, L, C)`` or 5D video latents ``(2*B, C, T, H, W)``)
+    by passing ``noise = v_target = eps - x_0``.
+
     Args:
-        policy: Predicted epsilon tensor of shape (2*B, C, H, W), stacked as [winners, losers].
-        reference: Frozen reference epsilon tensor of shape (2*B, C, H, W).
-        noise: Shared forward Gaussian noise tensor of shape (2*B, C, H, W).
+        policy: Predicted noise/velocity tensor of shape ``(2*B, ...)``, stacked as ``[winners, losers]``.
+        reference: Frozen reference prediction tensor of shape ``(2*B, ...)``.
+        noise: Shared target tensor of shape ``(2*B, ...)`` (Gaussian noise for DDPM, or ``eps - x_0`` for Flow Matching).
         alpha: Rényi-alpha upper-bound order (strictly > 1.0; 2.0 is canonical chi^2 CUBO, 1.5 default).
         beta: Logistic inverse temperature on dimensionless m_cubo (strictly > 0.0).
         lambda_w: Weight on Winner-ELBO manifold anchor rel_dw (>= 0.0; >= 0.5 guarantees zero winner overshoot).
@@ -52,18 +56,21 @@ def cubo_dpo_loss_and_stats(
         raise ValueError(f"CUBO-DPO requires finite lambda_w >= 0.0, got {lambda_w}")
     if not (math.isfinite(ref_floor) and ref_floor > 0.0):
         raise ValueError(f"CUBO-DPO requires finite ref_floor > 0.0, got {ref_floor}")
+    if policy.ndim < 2 or policy.shape[0] % 2 != 0:
+        raise ValueError(f"Expected policy tensor of shape (2*B, ...), got {tuple(policy.shape)}")
 
     policy_f = policy.float()
     reference_f = reference.float()
     noise_f = noise.float()
     delta = policy_f - reference_f
     ref_err = reference_f - noise_f
+    reduce_dims = tuple(range(1, delta.ndim))
 
     # Compute exact float32 MSEs & direct inner products to avoid catastrophic cancellation of (policy_mse - ref_mse).
-    policy_mse = (policy_f - noise_f).square().mean(dim=(1, 2, 3))
-    ref_mse = ref_err.square().mean(dim=(1, 2, 3))
-    kl_mse = delta.square().mean(dim=(1, 2, 3))
-    lin_err = 2.0 * (delta * ref_err).mean(dim=(1, 2, 3))
+    policy_mse = (policy_f - noise_f).square().mean(dim=reduce_dims)
+    ref_mse = ref_err.square().mean(dim=reduce_dims)
+    kl_mse = delta.square().mean(dim=reduce_dims)
+    lin_err = 2.0 * (delta * ref_err).mean(dim=reduce_dims)
     drift = lin_err + kl_mse
 
     lin_w, lin_l = lin_err.chunk(2)

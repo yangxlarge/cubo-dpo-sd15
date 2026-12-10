@@ -164,7 +164,20 @@ def test_math_invariants():
         assert torch.allclose(lin.weight, torch.full_like(lin.weight, d1 + (1.0 - d1) * 2.0), atol=1e-6)
     assert torch.allclose(lin.weight, torch.full_like(lin.weight, 2.0), atol=1e-6)
 
-    print("ALL 8 CUBO-DPO mathematical, convexity, symmetry & numerical invariants PASSED!")
+    # 9) Flow Matching / FLUX 3D packed DiT token shape (2*B, L, C) equivalence with 4D & strict convexity
+    pol_4d = (ref + 0.1 * torch.randn_like(ref)).requires_grad_(True)
+    pol_3d = pol_4d.detach().reshape(2 * B, H * W, C).clone().requires_grad_(True)
+    ref_3d = ref.reshape(2 * B, H * W, C)
+    v_tgt_3d = noise.reshape(2 * B, H * W, C)
+    l_4d, m_4d, _ = cubo_dpo_loss_and_stats(pol_4d, ref, noise, alpha=alpha, beta=beta, lambda_w=lam_w, ref_floor=0.1)
+    l_3d, m_3d, _ = cubo_dpo_loss_and_stats(pol_3d, ref_3d, v_tgt_3d, alpha=alpha, beta=beta, lambda_w=lam_w, ref_floor=0.1)
+    l_4d.backward()
+    l_3d.backward()
+    assert abs(l_4d.item() - l_3d.item()) < 1e-6
+    assert torch.allclose(m_4d, m_3d, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(pol_4d.grad.reshape_as(pol_3d), pol_3d.grad, atol=1e-6, rtol=1e-5)
+
+    print("ALL 9 CUBO-DPO mathematical, convexity, Flow-Matching 3D/4D, symmetry & numerical invariants PASSED!")
 
 
 if __name__ == "__main__":
