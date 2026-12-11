@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from cubo_dpo_loss import ModelEMA, cubo_dpo_loss_and_stats
+from cubo_dpo_loss import ModelEMA, atan_cubo_barrier, cubo_a_loss_and_stats, cubo_dpo_loss_and_stats
 
 
 def test_math_invariants():
@@ -236,7 +236,104 @@ def test_math_invariants():
     assert torch.allclose(m_v3, m_v3_3d, atol=1e-6, rtol=1e-5)
     assert torch.allclose(pol_v3.grad.reshape_as(pol_v3_3d), pol_v3_3d.grad, atol=1e-6, rtol=1e-5)
 
-    print("ALL 10 CUBO-DPO mathematical, convexity, kl_quad trust-region, Flow-Matching 3D/4D & stability invariants PASSED!")
+    # 11) CUBO-A barrier P_{u0}(k) = c_max*(k - u0*atan(k/u0)) precision, Taylor seam & bounded Rényi order
+    u0_a, c_max_a, beta_a, rf_a = 0.015, 1.0, 70.0, 0.01
+    ks = torch.tensor(
+        [0.0, 1e-10, 1e-6, 1e-4, 0.24999 * u0_a, 0.25 * u0_a, 0.25001 * u0_a, 0.005, 0.015, 0.1, 10.0, 1e6],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    vals_b = atan_cubo_barrier(ks, u0=u0_a, c_max=c_max_a)
+    assert torch.isfinite(vals_b).all() and (vals_b >= 0.0).all()
+    vals_b.sum().backward()
+    grads_b = ks.grad
+    assert torch.isfinite(grads_b).all()
+    ks64 = ks.detach().double()
+    r64 = ks64 / u0_a
+    r64_s = r64.clamp_max(1e-3)
+    r64_s2 = r64_s * r64_s
+    exact_vb = torch.where(
+        r64 < 1e-3,
+        c_max_a * u0_a * (r64_s * r64_s2) * (1.0 / 3.0 - r64_s2 * (1.0 / 5.0 - r64_s2 / 7.0)),
+        c_max_a * (ks64 - u0_a * torch.atan(r64)),
+    )
+    exact_gb = c_max_a * (r64 * r64) / (1.0 + r64 * r64)
+    vals_bd = vals_b.detach()
+    for i in range(len(ks)):
+        kv = float(ks64[i])
+        if kv == 0.0:
+            assert float(vals_bd[i]) == 0.0 and float(grads_b[i]) == 0.0
+        else:
+            assert abs(float(vals_bd[i]) - float(exact_vb[i])) / float(exact_vb[i]) < 2e-5
+            assert abs(float(grads_b[i]) - float(exact_gb[i])) / float(exact_gb[i]) < 2e-4
+            assert 0.0 < float(exact_vb[i]) / kv < c_max_a
+            assert 0.0 < float(grads_b[i]) <= c_max_a + 1e-6
+
+    # 12) CUBO-A zero origin KL tax & exact analytic gradients at arbitrary (delta_w, delta_l)
+    p0_a = ref.clone().requires_grad_(True)
+    l0_a, m0_a, _ = cubo_a_loss_and_stats(p0_a, ref, noise, u0=u0_a, c_max=c_max_a, beta=beta_a, lambda_w=lam_w, ref_floor=rf_a)
+    assert m0_a.shape == (25,)
+    assert abs(l0_a.item() - math.log(2.0) / beta_a) < 1e-6
+    assert abs(m0_a[22].item() - 1.0) < 1e-6 and abs(m0_a[23].item()) < 1e-6 and abs(m0_a[24].item() - 1.0) < 1e-6
+    l0_a.backward()
+    assert torch.allclose(p0_a.grad, pol0.grad, atol=1e-6, rtol=1e-5)
+
+    pol_ca = (ref + 0.08 * torch.randn_like(ref)).requires_grad_(True)
+    l_ca, m_ca, _ = cubo_a_loss_and_stats(pol_ca, ref, noise, u0=u0_a, c_max=c_max_a, beta=beta_a, lambda_w=lam_w, ref_floor=rf_a)
+    l_ca.backward()
+    gw_ca, gl_ca = pol_ca.grad.chunk(2)
+    dw_ca, dl_ca = (pol_ca.detach() - ref).chunk(2)
+    rkl_w_ca = dw_ca.square().mean(dim=(1, 2, 3), keepdim=True) / s_pair
+    rkl_l_ca = dl_ca.square().mean(dim=(1, 2, 3), keepdim=True) / s_pair
+    lin_w_ca = 2.0 * (dw_ca * ew).mean(dim=(1, 2, 3), keepdim=True)
+    lin_l_ca = 2.0 * (dl_ca * el).mean(dim=(1, 2, 3), keepdim=True)
+    m_cubo_ca = (lin_l_ca - lin_w_ca) / s_pair - atan_cubo_barrier(rkl_l_ca, u0=u0_a, c_max=c_max_a)
+    p_ca = torch.sigmoid(-beta_a * m_cubo_ca)
+    rw2_ca = (rkl_w_ca / u0_a).square()
+    rl2_ca = (rkl_l_ca / u0_a).square()
+    cw_ca = 1.0 + c_max_a * rw2_ca / (1.0 + rw2_ca)
+    cl_ca = c_max_a * rl2_ca / (1.0 + rl2_ca)
+    exp_gw_ca = (1.0 / B) * (2.0 / (n_el * s_pair)) * ((p_ca + lam_w) * ew + lam_w * cw_ca * dw_ca)
+    exp_gl_ca = (1.0 / B) * (2.0 * p_ca / (n_el * s_pair)) * (-el + cl_ca * dl_ca)
+    assert torch.allclose(gw_ca, exp_gw_ca, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(gl_ca, exp_gl_ca, atol=1e-6, rtol=1e-5)
+
+    # 13) CUBO-A global strict convexity, coercivity & bounded Lipschitz stiffness even at 50x shift
+    for shift_w, shift_l in ((0.0, 0.0), (0.3, -0.3), (-0.1, 0.1), (0.0, 2.0)):
+        def scalar_loss_ca(coords: torch.Tensor) -> torch.Tensor:
+            pol_h = torch.cat((ref[:B] + (shift_w + coords[0]) * u_w, ref[B:] + (shift_l + coords[1]) * u_l), dim=0)
+            l_val, _, _ = cubo_a_loss_and_stats(
+                pol_h, ref, noise, u0=u0_a, c_max=c_max_a, beta=beta_a, lambda_w=lam_w, ref_floor=rf_a
+            )
+            return l_val
+        eigvals = torch.linalg.eigvalsh(torch.autograd.functional.hessian(scalar_loss_ca, torch.zeros(2)))
+        assert (eigvals > -1e-7).all()
+    pol_far = (ref + 50.0 * torch.randn_like(ref)).requires_grad_(True)
+    l_far, m_far, _ = cubo_a_loss_and_stats(pol_far, ref, noise, u0=u0_a, c_max=c_max_a, beta=beta_a, lambda_w=lam_w, ref_floor=rf_a)
+    l_far.backward()
+    assert torch.isfinite(l_far) and torch.isfinite(pol_far.grad).all() and l_far.item() > 100.0
+    assert 1.0 <= m_far[22].item() <= 1.0 + c_max_a + 1e-6
+    assert 0.0 <= m_far[23].item() <= c_max_a + 1e-6
+    assert 1.0 <= m_far[24].item() <= 1.0 + c_max_a + 1e-6
+
+    # 14) CUBO-A 3D Flow Matching token equivalence & invalid hyperparam guards
+    pol_ca_3d = pol_ca.detach().reshape(2 * B, H * W, C).clone().requires_grad_(True)
+    l_ca_3d, m_ca_3d, _ = cubo_a_loss_and_stats(
+        pol_ca_3d, ref_3d, v_tgt_3d, u0=u0_a, c_max=c_max_a, beta=beta_a, lambda_w=lam_w, ref_floor=rf_a
+    )
+    l_ca_3d.backward()
+    assert abs(l_ca.item() - l_ca_3d.item()) < 1e-6
+    assert torch.allclose(m_ca, m_ca_3d, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(pol_ca.grad.reshape_as(pol_ca_3d), pol_ca_3d.grad, atol=1e-6, rtol=1e-5)
+    for bad_ca in ({"u0": 0.0}, {"u0": -0.01}, {"c_max": 0.0}, {"beta": 0.0}, {"lambda_w": -0.1}, {"ref_floor": 0.0}):
+        try:
+            cubo_a_loss_and_stats(ref, ref, noise, **bad_ca)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for {bad_ca}")
+
+    print("ALL 14 CUBO-DPO & CUBO-A mathematical, convexity, bounded-Rényi, Flow-Matching 3D/4D & stability invariants PASSED!")
 
 
 if __name__ == "__main__":

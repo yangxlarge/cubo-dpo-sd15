@@ -28,7 +28,7 @@ from torchvision.transforms.functional import pil_to_tensor
 from tqdm import tqdm
 from transformers import CLIPTextModel, CLIPTokenizer
 
-from cubo_dpo_loss import ModelEMA, cubo_dpo_loss_and_stats
+from cubo_dpo_loss import ModelEMA, cubo_a_loss_and_stats, cubo_dpo_loss_and_stats
 from eval_pickscore import evaluate_pickscore_checkpoint
 
 
@@ -118,8 +118,11 @@ def save_unet_checkpoint(args, accelerator, unet, step: int, ema: ModelEMA | Non
         raw_unet.save_pretrained(staging, safe_serialization=True)
     meta = {
         "step": step,
-        "training_method": "cubo-dpo",
+        "training_method": "cubo-a" if args.cubo_variant == "cubo_a" else "cubo-dpo",
+        "cubo_variant": args.cubo_variant,
         "cubo_alpha": args.cubo_alpha,
+        "cubo_u0": args.cubo_u0,
+        "cubo_c_max": args.cubo_c_max,
         "cubo_beta": args.cubo_beta,
         "cubo_lambda_w": args.cubo_lambda_w,
         "cubo_ref_floor": args.cubo_ref_floor,
@@ -189,9 +192,13 @@ def train(args):
         ema = ModelEMA(accelerator.unwrap_model(policy), decay=args.ema_decay, warmup=True)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    is_cubo_a = args.cubo_variant == "cubo_a"
     accelerator.init_trackers("cubo-dpo", config={
-        "method": "cubo-dpo",
+        "method": "cubo-a" if is_cubo_a else "cubo-dpo",
+        "cubo_variant": args.cubo_variant,
         "cubo_alpha": args.cubo_alpha,
+        "cubo_u0": args.cubo_u0,
+        "cubo_c_max": args.cubo_c_max,
         "cubo_beta": args.cubo_beta,
         "cubo_lambda_w": args.cubo_lambda_w,
         "cubo_ref_floor": args.cubo_ref_floor,
@@ -204,10 +211,20 @@ def train(args):
         "max_steps": total if total is not None else "unlimited",
         "seed": args.seed,
     })
+    if is_cubo_a:
+        obj_desc = (
+            f"objective: CUBO-A (Bounded Adaptive chi^2 Rényi, u0={args.cubo_u0}, c_max={args.cubo_c_max}, "
+            f"beta={args.cubo_beta}, lambda_w={args.cubo_lambda_w}, ref_floor={args.cubo_ref_floor}, "
+            f"ema_decay={args.ema_decay})"
+        )
+    else:
+        obj_desc = (
+            f"objective: CUBO-DPO (Form A, paired s_pair, alpha={args.cubo_alpha}, beta={args.cubo_beta}, "
+            f"lambda_w={args.cubo_lambda_w}, ref_floor={args.cubo_ref_floor}, kl_quad={args.cubo_kl_quad}, "
+            f"ema_decay={args.ema_decay})"
+        )
     accelerator.print(
-        f"objective: CUBO-DPO (Form A, paired s_pair, alpha={args.cubo_alpha}, beta={args.cubo_beta}, "
-        f"lambda_w={args.cubo_lambda_w}, ref_floor={args.cubo_ref_floor}, kl_quad={args.cubo_kl_quad}, "
-        f"ema_decay={args.ema_decay})\n"
+        f"{obj_desc}\n"
         f"num pairs: {len(pairs)} | epochs: {epochs} | global_batch: "
         f"{accelerator.num_processes * args.train_batch_size * accumulation} | lr: {args.learning_rate}",
         flush=True,
@@ -215,7 +232,7 @@ def train(args):
 
     progress = tqdm(total=total, initial=0, desc="steps", disable=not accelerator.is_main_process)
     step = 0
-    metrics = torch.zeros(24, device=device)
+    metrics = torch.zeros(25 if is_cubo_a else 24, device=device)
     t1 = timestep_count // 3
     t2 = (2 * timestep_count) // 3
     timestep_ranges = ((0, t1 - 1), (t1, t2 - 1), (t2, timestep_count - 1))
@@ -235,14 +252,24 @@ def train(args):
                     with torch.no_grad():
                         reference = frozen.reference(*features).sample
                     prediction = policy(*features).sample
-                loss, m_vec, pair_stats = cubo_dpo_loss_and_stats(
-                    prediction, reference, noise,
-                    alpha=args.cubo_alpha,
-                    beta=args.cubo_beta,
-                    lambda_w=args.cubo_lambda_w,
-                    ref_floor=args.cubo_ref_floor,
-                    kl_quad=args.cubo_kl_quad,
-                )
+                if is_cubo_a:
+                    loss, m_vec, pair_stats = cubo_a_loss_and_stats(
+                        prediction, reference, noise,
+                        u0=args.cubo_u0,
+                        c_max=args.cubo_c_max,
+                        beta=args.cubo_beta,
+                        lambda_w=args.cubo_lambda_w,
+                        ref_floor=args.cubo_ref_floor,
+                    )
+                else:
+                    loss, m_vec, pair_stats = cubo_dpo_loss_and_stats(
+                        prediction, reference, noise,
+                        alpha=args.cubo_alpha,
+                        beta=args.cubo_beta,
+                        lambda_w=args.cubo_lambda_w,
+                        ref_floor=args.cubo_ref_floor,
+                        kl_quad=args.cubo_kl_quad,
+                    )
                 accelerator.backward(loss)
                 metrics += m_vec
                 pair_margin, pair_w_drift, pair_l_drift = pair_stats
@@ -267,6 +294,7 @@ def train(args):
             if not accelerator.sync_gradients:
                 continue
             step += 1
+            reduced = (accelerator.reduce(metrics, reduction="mean") / accumulation).tolist()
             (
                 total_loss_v, pref_loss_v, win_loss_v, raw_acc_v, cubo_acc_v,
                 w_mse, l_mse, ref_w_mse, ref_l_mse,
@@ -274,7 +302,8 @@ def train(args):
                 rel_dw, rel_dl, rel_kl_w, rel_kl_l,
                 m_lin_v, quad_pen_v, m_cubo_v, p_mean_v, s_pair_v,
                 eff_cw_v, eff_cl_v,
-            ) = (accelerator.reduce(metrics, reduction="mean") / accumulation).tolist()
+            ) = reduced[:24]
+            alpha_eff_v = reduced[24] if is_cubo_a else args.cubo_alpha
             if not math.isfinite(total_loss_v):
                 raise RuntimeError(f"Non-finite CUBO-DPO loss at step {step}")
             metrics.zero_()
@@ -307,6 +336,7 @@ def train(args):
                 "cubo/s_pair": s_pair_v,
                 "cubo/eff_cw": eff_cw_v,
                 "cubo/eff_cl": eff_cl_v,
+                "cubo/alpha_eff": alpha_eff_v,
                 "cubo/grad_norm": last_grad_norm,
             }
             totals = accelerator.reduce(timestep_metrics, reduction="sum").tolist()
@@ -377,16 +407,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weight_decay", type=float, default=0.01)
     parser.add_argument("--train_batch_size", type=int, default=1, help="Preference pairs per GPU per micro-step.")
     parser.add_argument("--gradient_accumulation_steps", type=int, default=4)
+    parser.add_argument("--cubo_variant", choices=("cubo_a", "form_a"), default="cubo_a",
+                        help="Loss variant: 'cubo_a' (Bounded Adaptive chi^2 Rényi, default) or 'form_a' (v1/v3).")
+    parser.add_argument("--cubo_u0", type=float, default=0.015,
+                        help="[cubo_a] Relative KL trust scale u_0 > 0 in P_{u_0}(k) = c_max*(k - u_0*atan(k/u_0)).")
+    parser.add_argument("--cubo_c_max", type=float, default=1.0,
+                        help="[cubo_a] Asymptotic Rényi excess c_max > 0 (default 1.0 => alpha in (1, 2], chi^2 CUBO).")
     parser.add_argument("--cubo_alpha", type=float, default=1.5,
-                        help="Rényi-alpha upper-bound order (alpha > 1.0; 2.0 is canonical chi^2 CUBO, default 1.5).")
-    parser.add_argument("--cubo_beta", type=float, default=50.0,
+                        help="[form_a] Rényi-alpha upper-bound order (alpha > 1.0; 2.0 is canonical chi^2 CUBO).")
+    parser.add_argument("--cubo_beta", type=float, default=70.0,
                         help="Logistic preference inverse temperature beta > 0 on dimensionless m_cubo.")
     parser.add_argument("--cubo_lambda_w", type=float, default=0.5,
                         help="Weight on Winner-ELBO manifold anchor rel_dw (default 0.5).")
     parser.add_argument("--cubo_ref_floor", type=float, default=0.01,
-                        help="Numerical floor on paired timestep variance scale s_pair (0.01 canonical; 0.06 v3).")
+                        help="Numerical floor on paired timestep variance scale s_pair (0.01 cubo_a/v1; 0.06 v3).")
     parser.add_argument("--cubo_kl_quad", type=float, default=0.0,
-                        help="2nd-order chi^2 convex KL trust-region barrier kappa >= 0.0 (0.0 canonical; 25.0 v3).")
+                        help="[form_a] 2nd-order chi^2 convex KL trust-region barrier kappa >= 0.0 (0.0 v1; 25.0 v3).")
     parser.add_argument("--ema_decay", type=float, default=0.0,
                         help="Optional float32 EMA decay for saved/eval weights (0.0 = live weights; 0.995 = EMA).")
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -408,6 +444,10 @@ if __name__ == "__main__":
     args = build_parser().parse_args()
     if args.max_train_steps is not None and args.max_train_steps < 1:
         raise SystemExit("--max_train_steps must be positive")
+    if not (math.isfinite(args.cubo_u0) and args.cubo_u0 > 0.0):
+        raise SystemExit("--cubo_u0 must be finite and positive")
+    if not (math.isfinite(args.cubo_c_max) and args.cubo_c_max > 0.0):
+        raise SystemExit("--cubo_c_max must be finite and positive")
     if not (math.isfinite(args.cubo_alpha) and args.cubo_alpha > 1.0):
         raise SystemExit("--cubo_alpha must be finite and strictly > 1.0")
     if not (math.isfinite(args.cubo_beta) and args.cubo_beta > 0.0):
